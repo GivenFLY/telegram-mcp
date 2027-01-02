@@ -46,8 +46,8 @@ from telegram_mcp.tools.messages import (
     topic_thread_kwargs,
 )
 
-# chat_id -> {first_ts, last_ts, count, first_id, last_id, name, username}
-_pending_msgs: Dict[int, Dict[str, Any]] = {}
+# (account, chat_id) -> {first_ts, last_ts, count, first_id, last_id, name, username}
+_pending_msgs: Dict[Tuple[Optional[str], int], Dict[str, Any]] = {}
 # Groups and supergroups only. Private waits never read this queue.
 _pending_group_msgs: Dict[Tuple[Optional[str], int], List[Dict[str, Any]]] = {}
 _GROUP_QUEUE_CAP = 200
@@ -72,27 +72,39 @@ def _get_activity_event() -> asyncio.Event:
     return _activity_event
 
 
+def _wait_account(account: Optional[str]) -> Optional[str]:
+    """Label of the account to wait on, or None for every account."""
+    if account is None:
+        return None
+    get_client(account)  # refuses an unknown account
+    return canonical_account_label(account)
+
+
 def _scan_settled(
-    now: float, settle: float, only: Optional[int] = None
-) -> Tuple[Optional[int], Optional[float]]:
+    now: float, settle: float, only: Optional[int] = None, account: Optional[str] = None
+) -> Tuple[Optional[Tuple[Optional[str], int]], Optional[float]]:
     """Find a chat whose burst has been quiet for `settle` seconds.
 
-    Returns (settled_chat_id, seconds_until_soonest_chat_settles). The second
-    value is None when nothing is pending; the first is None when no chat has
+    Returns (settled (account, chat_id), seconds_until_soonest_chat_settles). The
+    second value is None when nothing is pending; the first is None when no chat has
     settled yet. With `only` set, every other chat is ignored — waiting for one
-    person must not be interrupted by unrelated conversations.
+    person must not be interrupted by unrelated conversations. `account` ignores
+    the chats of other accounts in the same way.
     """
     soonest_remaining = None
-    for cid, rec in list(_pending_msgs.items()):
+    for key, rec in list(_pending_msgs.items()):
+        label, cid = key
         if (is_chat_allowlist_enabled() or is_chat_blocklist_enabled()) and not is_chat_allowed(
             cid
         ):
             continue
         if only is not None and cid != only:
             continue
+        if account is not None and label != account:
+            continue
         quiet = now - rec["last_ts"]
         if quiet >= settle:
-            return cid, None
+            return key, None
         rem = settle - quiet
         if soonest_remaining is None or rem < soonest_remaining:
             soonest_remaining = rem
@@ -110,10 +122,17 @@ async def _wait_target(chat_id, account=None) -> Optional[int]:
     return get_marked_id(entity)
 
 
-def _burst_summary(chat_id: int, rec: Dict[str, Any]) -> Dict[str, Any]:
+def _account_field(label: Optional[str]) -> Dict[str, str]:
+    """The receiving account, named only when several are configured."""
+    return {"account": label} if label is not None and is_multi_mode() else {}
+
+
+def _burst_summary(key: Tuple[Optional[str], int], rec: Dict[str, Any]) -> Dict[str, Any]:
     """Settled-burst record shared by wait_for_settled_message and the feed."""
+    account, chat_id = key
     return {
         "event": True,
+        **_account_field(account),
         "chat_id": chat_id,
         "name": sanitize_name(rec["name"]),
         "username": rec["username"],
@@ -179,10 +198,10 @@ async def _feed_loop(settle_ms: int) -> None:
     ev = _get_activity_event()
     while True:
         try:
-            settled_cid, soonest_remaining = _scan_settled(time.monotonic(), settle)
-            if settled_cid is not None:
-                rec = _pending_msgs[settled_cid]
-                line = dict(_burst_summary(settled_cid, rec), ts=round(time.time(), 2))
+            settled, soonest_remaining = _scan_settled(time.monotonic(), settle)
+            if settled is not None:
+                rec = _pending_msgs[settled]
+                line = dict(_burst_summary(settled, rec), ts=round(time.time(), 2))
                 del line["event"]
                 # ponytail: append-only file; rotate it manually (tail -F survives rotation)
                 with _open_feed_append() as f:
@@ -190,7 +209,7 @@ async def _feed_loop(settle_ms: int) -> None:
                 # Pop only after a successful write (no await in between, so no
                 # consumer can observe the burst twice); a write failure retries
                 # the same burst on the next iteration instead of dropping it.
-                _pending_msgs.pop(settled_cid, None)
+                _pending_msgs.pop(settled, None)
                 continue
             if soonest_remaining is not None:
                 await asyncio.sleep(soonest_remaining)
@@ -252,9 +271,9 @@ async def _on_new_incoming(event, account: Optional[str] = None) -> None:
             return
         now = time.monotonic()
         msg_id = event.message.id
-        rec = _pending_msgs.get(chat_id)
+        rec = _pending_msgs.get((account, chat_id))
         if rec is None:
-            _pending_msgs[chat_id] = {
+            _pending_msgs[(account, chat_id)] = {
                 "first_ts": now,
                 "last_ts": now,
                 "count": 1,
@@ -1045,16 +1064,20 @@ async def wait_for_new_message(
             any unrelated conversation wakes the call and you burn turns on
             messages you are not waiting for. Other chats keep accumulating and
             are still there when you ask for them.
+        account: Only this account's messages. Omitted: all accounts, and with
+            several accounts each chat names its `account`.
     """
     try:
+        label = _wait_account(account)
         target = await _wait_target(chat_id, account)
         ev = _get_activity_event()
         deadline = time.monotonic() + timeout
         while True:
             pending = {
-                cid: rec
-                for cid, rec in _pending_msgs.items()
+                (source, cid): rec
+                for (source, cid), rec in _pending_msgs.items()
                 if (target is None or cid == target)
+                and (label is None or source == label)
                 and (
                     not (is_chat_allowlist_enabled() or is_chat_blocklist_enabled())
                     or is_chat_allowed(cid)
@@ -1063,13 +1086,14 @@ async def wait_for_new_message(
             if pending:
                 chats = [
                     {
+                        **_account_field(source),
                         "chat_id": cid,
                         "name": sanitize_name(rec["name"]),
                         "username": rec["username"],
                         "count": rec["count"],
                         "last_message_id": rec["last_id"],
                     }
-                    for cid, rec in pending.items()
+                    for (source, cid), rec in pending.items()
                 ]
                 return json.dumps({"event": True, "pending_chats": chats}, ensure_ascii=False)
 
@@ -1126,18 +1150,21 @@ async def wait_for_settled_message(
             other conversation wakes the call, wastes a turn, and tempts you into
             sleep-polling. Bursts from other chats stay pending and are returned by
             later unfiltered calls.
+        account: Only this account's messages. Omitted: all accounts, and with
+            several accounts the result names its `account`.
     """
     try:
+        label = _wait_account(account)
         target = await _wait_target(chat_id, account)
         settle = settle_ms / 1000.0
         deadline = time.monotonic() + max_wait_ms / 1000.0
         ev = _get_activity_event()
         while True:
             now = time.monotonic()
-            settled_cid, soonest_remaining = _scan_settled(now, settle, only=target)
-            if settled_cid is not None:
-                rec = _pending_msgs.pop(settled_cid)
-                return json.dumps(_burst_summary(settled_cid, rec), ensure_ascii=False)
+            settled, soonest_remaining = _scan_settled(now, settle, only=target, account=label)
+            if settled is not None:
+                rec = _pending_msgs.pop(settled)
+                return json.dumps(_burst_summary(settled, rec), ensure_ascii=False)
             remaining_total = deadline - now
             if remaining_total <= 0:
                 return json.dumps(

@@ -96,7 +96,7 @@ async def test_wait_tools_get_the_collectible_username(monkeypatch, is_private):
     )
 
     if is_private:
-        record = events._pending_msgs[chat_id]
+        record = events._pending_msgs[(None, chat_id)]
     else:
         [record] = events._pending_group_msgs[(None, chat_id)]
     assert record["username"] == "main_name"
